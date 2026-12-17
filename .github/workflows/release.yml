@@ -1,0 +1,18 @@
+# Wypchnięcie tagu v* buduje instalator i dodaje go do Releases.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: Copy-Item target/release/kapkap.exe KapKap-Setup.exe
+      - run: gh release create $env:GITHUB_REF_NAME KapKap-Setup.exe --title "KapKap $env:GITHUB_REF_NAME" --notes "Pobierz KapKap-Setup.exe i uruchom. Instalacja bez uprawnień administratora. Plik nie jest podpisany, więc SmartScreen może ostrzec."
+        env:
+          GH_TOKEN: ${{ github.token }}

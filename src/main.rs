@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod data;
+mod install;
 mod sound;
+mod tray;
 mod ui;
 
 use std::cell::{Cell, RefCell};
@@ -47,6 +49,9 @@ struct App {
     pressed: Cell<Option<Id>>,
     focus: Cell<Option<Id>>,
     pulse: Cell<f32>,
+    icon: HICON,
+    /// Komunikat Eksploratora po restarcie paska zadań.
+    taskbar_created: u32,
 }
 
 thread_local! {
@@ -348,14 +353,20 @@ fn autostart_enabled() -> bool {
 }
 
 fn set_autostart(on: bool) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    set_autostart_for(on.then_some(exe.as_path()))
+}
+
+/// `Some` włącza autostart dla podanego pliku, `None` wyłącza.
+fn set_autostart_for(exe: Option<&std::path::Path>) -> std::io::Result<()> {
     let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
     let code = unsafe {
-        if on {
-            let exe = std::env::current_exe()?;
-            let cmd = wide(&format!("\"{}\" --autostart", exe.display()));
-            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, cmd.as_ptr().cast(), (cmd.len() * 2) as u32)
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr())
+        match exe {
+            Some(exe) => {
+                let cmd = wide(&format!("\"{}\" --autostart", exe.display()));
+                RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), REG_SZ, cmd.as_ptr().cast(), (cmd.len() * 2) as u32)
+            }
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()),
         }
     };
     if code == ERROR_SUCCESS {
@@ -382,6 +393,14 @@ fn apply_title_theme(hwnd: HWND, dark: bool) {
     let value = dark as i32;
     // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE
     unsafe { DwmSetWindowAttribute(hwnd, 20, (&value as *const i32).cast(), 4) };
+}
+
+fn show_window(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
 }
 
 fn paint(hwnd: HWND, app: &App) {
@@ -503,12 +522,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             redraw(hwnd);
         }
         WM_KEYDOWN => key_down(hwnd, app, wp as u16),
-        // X tylko minimalizuje: program musi działać, żeby przypomnieć.
+        // X chowa do zasobnika. Podczas alarmu tylko minimalizuje,
+        // żeby przycisk na pasku zadań dalej migał.
         WM_CLOSE => {
-            ShowWindow(hwnd, SW_MINIMIZE);
+            let ringing = app.ringing.borrow().is_some();
+            ShowWindow(hwnd, if ringing { SW_MINIMIZE } else { SW_HIDE });
         }
+        tray::WM_TRAY => match lp as u32 {
+            WM_LBUTTONUP => show_window(hwnd),
+            WM_RBUTTONUP => match tray::menu(hwnd, view(app).enabled(Id::Take)) {
+                tray::MENU_OPEN => show_window(hwnd),
+                tray::MENU_TAKE => activate(hwnd, app, Id::Take),
+                tray::MENU_QUIT => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            },
+            _ => {}
+        },
+        m if m == app.taskbar_created => tray::add(hwnd, app.icon),
         WM_DESTROY => {
             app.stop_sound();
+            tray::remove(hwnd);
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -537,15 +572,26 @@ fn drop_icon() -> HICON {
 }
 
 fn main() {
-    let autostarted = std::env::args().any(|a| a == "--autostart");
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    let autostarted = has("--autostart");
+    let quiet = has("--quiet");
+    if has("--uninstall") {
+        return install::uninstall(quiet);
+    }
+    let is_setup = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|n| n.to_string_lossy().to_lowercase().contains("setup")))
+        .unwrap_or(false);
+    if is_setup || has("--install") {
+        return install::install(quiet);
+    }
     unsafe {
         // Jedna instancja: druga tylko pokazuje okno pierwszej.
         CreateMutexW(null(), 0, wide("Local\\KapKapSingleton").as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let other = FindWindowW(wide(CLASS).as_ptr(), null());
             if !other.is_null() && !autostarted {
-                ShowWindow(other, SW_RESTORE);
-                SetForegroundWindow(other);
+                show_window(other);
             }
             return;
         }
@@ -605,6 +651,8 @@ fn main() {
             pressed: Cell::new(None),
             focus: Cell::new(None),
             pulse: Cell::new(0.0),
+            icon,
+            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
         }));
         APP.with(|a| a.set(app));
         apply_title_theme(hwnd, app.dark.get());
@@ -616,8 +664,11 @@ fn main() {
             }
         }
         app.autostart.set(autostart_enabled());
+        tray::add(hwnd, app.icon);
 
-        ShowWindow(hwnd, if autostarted { SW_SHOWMINNOACTIVE } else { SW_SHOWNORMAL });
+        if !autostarted {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
         SetTimer(hwnd, TIMER_CLOCK, 1000, None);
         tick(hwnd, app);
 
