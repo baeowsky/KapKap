@@ -1,5 +1,5 @@
 /target
-/app
+/dist
 # prywatne dane (i tak trzymane w %APPDATA%\KapKap)
 config.txt
 historia.csv
