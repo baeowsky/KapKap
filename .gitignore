@@ -1,0 +1,5 @@
+/target
+/app
+# prywatne dane (i tak trzymane w %APPDATA%\KapKap)
+config.txt
+historia.csv
